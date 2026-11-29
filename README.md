@@ -1,13 +1,15 @@
 GD compression implentated by link/to/github/repo 
 The method has been adapted to the specific task of the project. 
 
-_______________________________________________________________**PURPOSE**_________________________________________________________________
+* README NOT COMPLETE YET *
+
+______________________________________________________________**PURPOSE**______________________________________________________________
 Starting from an Image dataset (RAW_IMG), the idea is to obtain a representation (INPUT_IMG) of the compressed file (COMPR_IMG).
 The INPUT_IMG is therefore used as input for a neural network model, trying to determine the right class to which the image belongs. 
 This process could result as a good starting point for obtaining a faster training and evaluation, reducing the overall parameters of the 
 network and also lighter overload of the machine. 
 
-______________________________________________________________**HOW TO USE**_______________________________________________________________
+______________________________________________________________**HOW TO USE**______________________________________________________________
 
 1. DATASET
 First of all, select a dataset, and save it in the data folder, for the trials I used CIFAR-10, available from Python libraries for the
