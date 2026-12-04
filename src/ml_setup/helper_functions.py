@@ -35,6 +35,9 @@ def train_step(model, data_loader, loss_fn, optimizer, device):
     metrics = {"loss": loss_sum / count, "accuracy": 100.0 * correct / count,
                "training_seconds": timer() - start}
     print(f"Train loss: {metrics['loss']:.5f} | Train accuracy: {metrics['accuracy']:.2f}%")
+    print("Model:", next(model.parameters()).device)
+    print("Input:", x.device)
+    print("Loss:", loss.device)
     return metrics
 
 

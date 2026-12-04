@@ -144,5 +144,121 @@ class CustomResNet18(models.ResNet):
     # Inherit ResNet.forward from the parent class: it already supports the configured conv1
 
 
-#model = CustomResNet50_15M()
-#print(model)
+
+class _CifarResidualBlock(nn.Module):
+    """Two 3x3 convolutions with the parameter-free CIFAR option-A shortcut."""
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.stride = stride
+        self.out_channels = out_channels
+        # Padding preserves resolution for stride 1; stride 2 halves it.
+        # BatchNorm has its own offset (=bias), so convolution biases are unnecessary.
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3,
+                               stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False)
+        # Each convolution needs separate running statistics and affine weights.
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+    def forward(self, x):
+        # The main branch learns a residual correction to the shortcut.
+        residual = self.relu(self.bn1(self.conv1(x)))
+        residual = self.bn2(self.conv2(residual))
+
+        # Skip connection (called "shortcut"). It has to match the shape of
+        # the output of a block, so with "stride" parameter it possible to
+        # set that. stride=1 keeps the input resolution for each channel;
+        # stride=2 halves it.
+        shortcut = x[:, :, ::self.stride, ::self.stride]
+        extra_channels = self.out_channels - shortcut.shape[1]
+        if extra_channels:
+            left = extra_channels // 2
+            right = extra_channels - left
+            # new_zeros inherits x's device and dtype (including on CUDA).
+            shape = (x.shape[0], left, shortcut.shape[2], shortcut.shape[3])
+            right_shape = (x.shape[0], right, shortcut.shape[2], shortcut.shape[3])
+            shortcut = torch.cat((x.new_zeros(shape), shortcut,
+                                  x.new_zeros(right_shape)), dim=1)
+
+        # Both branches now have the same [batch, channels, height, width].
+        return self.relu(residual + shortcut)
+
+
+class CustomResNet20(nn.Module):
+    """CIFAR ResNet20, trained from scratch on single-channel feature maps.
+
+    Depth: one stem convolution + nine two-convolution blocks + one classifier.
+    Stage widths are 16/32/64; option-A shortcuts have no learned parameters.
+    No ImageNet weights, frozen layers, or initial max-pooling are used.
+    At 224x224, stage resolutions are 224x224, 112x112, and 56x56.
+    """
+
+    def __init__(self, num_classes=10, *, in_channels=1, downsampling=False):
+        super().__init__()
+        if type(num_classes) is not int or num_classes < 1:
+            raise ValueError("num_classes must be a positive integer")
+        if type(in_channels) is not int or in_channels < 1:
+            raise ValueError("in_channels must be a positive integer")
+        
+        # Unlike the ImageNet stem (7x7, stride 2, max-pool), this small
+        # 3x3 stem keeps all spatial positions of the input representation.
+        stride = 2 if downsampling else 1
+        self.conv1 = nn.Conv2d(in_channels, out_channels=16, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(16)
+        self.relu = nn.ReLU(inplace=True)
+
+        # Each stage has three blocks. Only the first block of stages 2/3
+        # changes width and resolution; the other shortcuts are identities.
+        self.layer1 = self._make_stage(16, 16, stride=1)
+        self.layer2 = self._make_stage(16, 32, stride=2)
+        self.layer3 = self._make_stage(32, 64, stride=2)
+        # Average every channel over space, regardless of input resolution.
+        # This avoids a large classifier tied to the 224x224 image size.
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Linear(64, num_classes)
+
+        # All weights start here, rather than being copied from a larger model.
+        for module in self.modules():
+            if isinstance(module, nn.Conv2d):
+                nn.init.kaiming_normal_(module.weight, mode="fan_out", nonlinearity="relu")
+            elif isinstance(module, nn.BatchNorm2d):
+                nn.init.ones_(module.weight)
+                nn.init.zeros_(module.bias)
+            elif isinstance(module, nn.Linear):
+                nn.init.normal_(module.weight, mean=0.0, std=0.01)
+                nn.init.zeros_(module.bias)
+
+    @staticmethod
+    def _make_stage(in_channels, out_channels, stride):
+        return nn.Sequential(
+            _CifarResidualBlock(in_channels, out_channels, stride),
+            _CifarResidualBlock(out_channels, out_channels),
+            _CifarResidualBlock(out_channels, out_channels),
+        )
+
+    def forward(self, x):
+        x = self.relu(self.bn1(self.conv1(x)))
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.avgpool(x)       # [batch, 64, 1, 1]
+        x = torch.flatten(x, 1)   # [batch, 64]; preserve the batch dimension.
+        # Return raw logits. CrossEntropyLoss applies log-softmax internally.
+        return self.fc(x)
+
+
+if __name__ == "__main__":
+    "Test script for analyze the details of the models"
+
+
+    model = CustomResNet50_15M()
+    #print(model)
+
+    for name, param in model.named_parameters():
+        print(f"{name:20s} | shape: {str(tuple(param.shape)):15s} | grad: {param.requires_grad}")
+
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Total parameters: {total_params} | Trainable: {trainable_params}")

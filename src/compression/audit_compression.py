@@ -1,8 +1,9 @@
-"""Read existing IGD headers and file sizes; never recompress or decode pixels."""
+"""Audit existing IGD sizes, optionally excluding Huffman deviations; never recompress."""
 from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 import json
@@ -10,10 +11,49 @@ import math
 from pathlib import Path
 import statistics
 import struct
+import subprocess
 import time
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def ml_storage_metrics(full_bytes: int, deviation_bytes: int, raw_bytes: int) -> dict:
+    """Retain all IGD overhead; remove only the byte-aligned deviation stream."""
+    if full_bytes <= 0 or raw_bytes <= 0 or not 0 <= deviation_bytes <= full_bytes:
+        raise ValueError("Invalid byte counts for ML storage accounting")
+    ml_bytes = full_bytes - deviation_bytes
+    return dict(deviation_bytes=deviation_bytes, ml_bytes=ml_bytes,
+                ml_compression_rate_raw_pct=100 * ml_bytes / raw_bytes,
+                ml_compression_rate_full_pct=100 * ml_bytes / full_bytes)
+
+
+@contextmanager
+def ml_size_reader(helper: Path | None):
+    """Use one persistent parser process for the whole audit, when requested."""
+    if helper is None:
+        yield None
+        return
+    with subprocess.Popen([str(helper.resolve())], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, encoding="utf-8") as process:
+        try:
+            yield process
+        finally:
+            process.stdin.close()
+            process.stdout.close()
+            process.wait()
+
+
+def read_ml_sizes(process, path: Path, full_bytes: int, raw_bytes: int) -> dict:
+    process.stdin.write(str(path.resolve()) + "\n")
+    process.stdin.flush()
+    response = process.stdout.readline().strip()
+    if not response or response.startswith("ERROR\t"):
+        raise ValueError(f"Cannot measure ML storage for {path}: {response or 'helper terminated'}")
+    measured_full, deviation_bytes = map(int, response.split("\t"))
+    if measured_full != full_bytes:
+        raise ValueError(f"IGD size changed during audit: {path}")
+    return ml_storage_metrics(full_bytes, deviation_bytes, raw_bytes)
 
 
 def image_id(value: str) -> str:
@@ -130,7 +170,9 @@ def summarize(rows: list[dict]) -> dict:
                 metrics={key: describe([r[key] for r in rows if r.get(key) is not None])
                          for key in ("igd_bytes", "saving_raw_pct", "raw_to_igd_ratio",
                                      "bits_per_pixel", "png_bytes", "saving_png_pct", "K", "base_bits",
-                                     "npz_bytes", "tensor_bytes", "npz_reduction_raw_pct")
+                                     "npz_bytes", "tensor_bytes", "npz_reduction_raw_pct",
+                                     "deviation_bytes", "ml_bytes", "ml_compression_rate_raw_pct",
+                                     "ml_compression_rate_full_pct")
                          if any(r.get(key) is not None for r in rows)})
     if any("npz_bytes" in r for r in rows):
         matched = [r for r in rows if r.get("npz_bytes") is not None]
@@ -140,6 +182,16 @@ def summarize(rows: list[dict]) -> dict:
                       tensor_bytes=sum(r["tensor_bytes"] for r in matched),
                       npz_paired_raw_bytes=matched_raw,
                       total_npz_reduction_raw_pct=100 * (1 - npz / matched_raw) if matched_raw else None)
+    if any("ml_bytes" in r for r in rows):
+        matched = [r for r in rows if r.get("ml_bytes") is not None]
+        ml = sum(r["ml_bytes"] for r in matched)
+        ml_raw = sum(r["raw_bytes"] for r in matched)
+        ml_full = sum(r["igd_bytes"] for r in matched)
+        result.update(ml_comparison_count=len(matched), ml_bytes=ml,
+                      deviation_bytes=sum(r["deviation_bytes"] for r in matched),
+                      ml_paired_raw_bytes=ml_raw, ml_paired_full_bytes=ml_full,
+                      total_ml_compression_rate_raw_pct=100 * ml / ml_raw if ml_raw else None,
+                      total_ml_compression_rate_full_pct=100 * ml / ml_full if ml_full else None)
     return result
 
 
@@ -196,6 +248,29 @@ def write_readable_report(report: dict, path: Path) -> None:
                     lines.append(f"| {key} | {values} |")
         lines.extend(["", f"Missing NPZs: {len(report['missing_npz'])}.",
                       f"NPZs without a matching IGD: {len(report['unmatched_npz'])}.", ""])
+    if report.get("configuration", {}).get("ml_storage"):
+        lines.extend(["## ML storage without deviations", "",
+                      "S_ML = full IGD bytes minus the byte-aligned Huffman deviation stream.",
+                      "All other bytes are retained, including bases, IDs, codebooks, offsets and metadata.",
+                      "Compression rate (%) = 100 * S_ML / S_reference. Lower is smaller; 100% means equal size.",
+                      "This is storage accounting, not a new valid IGD file or an NPZ/tensor size; it cannot reconstruct full RGB.", "",
+                      "| Group | Images | S_ML bytes | Removed deviation bytes | Rate vs raw RGB | Rate vs full IGD |",
+                      "|---|---:|---:|---:|---:|---:|"])
+        for name, group in report["groups"].items():
+            lines.append(f"| {name} | {group['ml_comparison_count']} | {group['ml_bytes']:,} | "
+                         f"{group['deviation_bytes']:,} | {group['total_ml_compression_rate_raw_pct']:.2f}% | "
+                         f"{group['total_ml_compression_rate_full_pct']:.2f}% |")
+        for name, group in report["groups"].items():
+            lines.extend(["", f"### {name} ML rate distribution", "",
+                          "| Rate (%) | Mean | Population std | Min | P05 | Median | P95 | P99 | Max |",
+                          "|---|---:|---:|---:|---:|---:|---:|---:|---:|"])
+            for key in ("ml_compression_rate_raw_pct", "ml_compression_rate_full_pct"):
+                stats = group["metrics"].get(key)
+                if stats:
+                    values = " | ".join(f"{stats[k]:.2f}" for k in
+                                        ("mean", "std_population", "min", "p05", "median", "p95", "p99", "max"))
+                    lines.append(f"| {key} | {values} |")
+        lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
@@ -204,12 +279,19 @@ def main():
     parser.add_argument("--igd-root", type=Path, default=ROOT / "data/cifar-10_compressed_1x1")
     parser.add_argument("--original-root", type=Path, default=ROOT / "data/cifar-10_resized")
     parser.add_argument("--npz-root", type=Path, help="Optional feature archives with the same train/test layout as --igd-root")
+    parser.add_argument("--ml-storage", action="store_true",
+                        help="Measure bases/IDs plus retained overhead, excluding Huffman deviations")
+    parser.add_argument("--ml-sizes-bin", type=Path,
+                        default=ROOT / "src/gdcompress/target/release/igd_ml_sizes.exe",
+                        help="Streaming IGD parser used by --ml-storage")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--k-report", type=Path)
     parser.add_argument("--k-report-split", help="Explicit split for legacy reports without split identifiers")
     parser.add_argument("--split-file", type=Path, help="Saved train_ids/val_ids JSON; assigns train rows to training/validation")
     parser.add_argument("--k-min", type=int, default=32, help="Analysis threshold only; does not change compression")
     args = parser.parse_args()
+    if args.ml_storage and not args.ml_sizes_bin.is_file():
+        parser.error("Build igd_ml_sizes first: cargo build --release --locked --manifest-path src/gdcompress/Cargo.toml --bin igd_ml_sizes")
     if args.k_min < 1:
         parser.error("--k-min must be positive")
     if args.k_report and not args.k_report_split:
@@ -241,52 +323,55 @@ def main():
                 memberships[key] = name
     start = time.perf_counter()
     rows, missing_png, seen = [], [], set()
-    for index, path in enumerate(paths, 1):
-        relative = path.relative_to(args.igd_root)
-        split_name = relative.parts[0] if len(relative.parts) > 1 else "unspecified"
-        key = (split_name, path.stem)
-        if key in seen:
-            raise ValueError(f"Ambiguous image identity: {key}")
-        seen.add(key)
-        row = dict(split=split_name, image_id=path.stem, igd_path=relative.as_posix(),
-                   evaluation_partition=None, K=None, base_bits=None,
-                   below_k_min=None, png_bytes=None, saving_png_pct=None,
-                   **read_header(path))
-        if split_name == "train" and memberships:
-            if path.stem not in memberships:
-                raise ValueError(f"Missing split membership: {path.stem}")
-            row["evaluation_partition"] = memberships[path.stem]
-        if split_name == args.k_report_split and args.k_report:
-            record = k_rows.get(path.stem)
-            if record is None:
-                raise ValueError(f"Missing K report entry: {path}")
-            if (record["width"], record["height"]) != (row["width"], row["height"]):
-                raise ValueError(f"K report dimensions differ: {path}")
-            row.update(K=record["num_bases"], base_bits=record["base_bits"],
-                       below_k_min=record["num_bases"] < args.k_min)
-        png = args.original_root / relative.with_suffix(".png")
-        if png.is_file():
-            row["png_bytes"] = png.stat().st_size
-            if row["png_bytes"]:
-                row["saving_png_pct"] = 100 * (1 - row["igd_bytes"] / row["png_bytes"])
-        else:
-            missing_png.append(relative.with_suffix(".png").as_posix())
-        if args.npz_root is not None:
-            row.update(npz_path=None, npz_bytes=None, tensor_bytes=None,
-                       npz_arrays=None, npz_reduction_raw_pct=None)
-            npz = npz_index.get(key)
-            if npz is None:
-                missing_npz.append(relative.with_suffix(".network.npz").as_posix())
+    with ml_size_reader(args.ml_sizes_bin if args.ml_storage else None) as ml_reader:
+        for index, path in enumerate(paths, 1):
+            relative = path.relative_to(args.igd_root)
+            split_name = relative.parts[0] if len(relative.parts) > 1 else "unspecified"
+            key = (split_name, path.stem)
+            if key in seen:
+                raise ValueError(f"Ambiguous image identity: {key}")
+            seen.add(key)
+            row = dict(split=split_name, image_id=path.stem, igd_path=relative.as_posix(),
+                       evaluation_partition=None, K=None, base_bits=None,
+                       below_k_min=None, png_bytes=None, saving_png_pct=None,
+                       **read_header(path))
+            if ml_reader is not None:
+                row.update(read_ml_sizes(ml_reader, path, row["igd_bytes"], row["raw_bytes"]))
+            if split_name == "train" and memberships:
+                if path.stem not in memberships:
+                    raise ValueError(f"Missing split membership: {path.stem}")
+                row["evaluation_partition"] = memberships[path.stem]
+            if split_name == args.k_report_split and args.k_report:
+                record = k_rows.get(path.stem)
+                if record is None:
+                    raise ValueError(f"Missing K report entry: {path}")
+                if (record["width"], record["height"]) != (row["width"], row["height"]):
+                    raise ValueError(f"K report dimensions differ: {path}")
+                row.update(K=record["num_bases"], base_bits=record["base_bits"],
+                           below_k_min=record["num_bases"] < args.k_min)
+            png = args.original_root / relative.with_suffix(".png")
+            if png.is_file():
+                row["png_bytes"] = png.stat().st_size
+                if row["png_bytes"]:
+                    row["saving_png_pct"] = 100 * (1 - row["igd_bytes"] / row["png_bytes"])
             else:
-                used_npz.add(key)
-                sizes = read_npz_sizes(npz, row["width"], row["height"])
-                arrays = sizes.pop("npz_arrays")
-                row.update(sizes, npz_path=npz.relative_to(args.npz_root).as_posix(),
-                           npz_arrays=json.dumps(arrays),
-                           npz_reduction_raw_pct=100 * (1 - sizes["npz_bytes"] / row["raw_bytes"]))
-        rows.append(row)
-        if index % 10000 == 0:
-            print(f"Read {index}/{len(paths)} IGD headers", flush=True)
+                missing_png.append(relative.with_suffix(".png").as_posix())
+            if args.npz_root is not None:
+                row.update(npz_path=None, npz_bytes=None, tensor_bytes=None,
+                           npz_arrays=None, npz_reduction_raw_pct=None)
+                npz = npz_index.get(key)
+                if npz is None:
+                    missing_npz.append(relative.with_suffix(".network.npz").as_posix())
+                else:
+                    used_npz.add(key)
+                    sizes = read_npz_sizes(npz, row["width"], row["height"])
+                    arrays = sizes.pop("npz_arrays")
+                    row.update(sizes, npz_path=npz.relative_to(args.npz_root).as_posix(),
+                               npz_arrays=json.dumps(arrays),
+                               npz_reduction_raw_pct=100 * (1 - sizes["npz_bytes"] / row["raw_bytes"]))
+            rows.append(row)
+            if index % 10000 == 0:
+                print(f"Read {index}/{len(paths)} IGD headers", flush=True)
     if not args.k_report:
         for row in rows:
             for field in ("K", "base_bits", "below_k_min"):
@@ -325,6 +410,11 @@ def main():
         report["conventions"].update(
             npz="Archive file bytes include metadata and ZIP/NPY overhead; tensor_bytes excludes overhead and uses the stored dtype, not float32",
             npz_comparison="Same split/image ID and matching dimensions; content/provenance and ZIP payload CRC are not verified. Features are not a lossless RGB replacement")
+    if args.ml_storage:
+        report["conventions"].update(
+            ml_storage="S_ML = full IGD bytes minus serialized Huffman deviation bytes, rounded up to a whole byte; all other overhead retained",
+            ml_compression_rate="100 * S_ML / reference bytes; references are raw RGB/RGBA and full IGD; aggregate rates use byte totals",
+            ml_validation="IGD parsed by gdcompress; Huffman only; no RGB reconstruction or lossless round-trip check")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     with (args.output_dir / "per_image.csv").open("x", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))

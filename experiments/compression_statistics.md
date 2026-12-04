@@ -1,5 +1,46 @@
 # Compression baseline and K_min experiment
 
+## ML storage accounting without deviations
+
+Use the optional `--ml-storage` audit mode to measure the retained fraction of
+existing Huffman IGDs. No compression or RGB reconstruction is performed.
+
+```powershell
+cargo build --release --locked --manifest-path src/gdcompress/Cargo.toml --bin igd_ml_sizes
+python src/compression/audit_compression.py --ml-storage --igd-root data/cifar-10_compressed_1x1_Kmin --output-dir statistics/compression_kmin_ml_storage
+```
+
+For the original baseline, pass `--igd-root data/cifar-10_compressed_1x1`
+and choose a separate output directory. Existing outputs are not overwritten.
+`--ml-sizes-bin PATH` overrides the parser executable. Without `--ml-storage`,
+the existing header-only audit behavior is preserved.
+
+`igd_ml_sizes` uses gdcompress's IGD parser in a single persistent process and
+reports full-file bytes and the byte-aligned Huffman deviation stream size.
+This includes padding in that stream: `ceil(deviation_bits / 8)`.
+Normal and RLE streams interleave IDs and deviations and are rejected in this
+mode rather than reported with an inaccurate byte subtraction.
+
+Definitions and output columns:
+
+- `deviation_bytes`: serialized deviation-stream bytes removed in accounting.
+- `ml_bytes` (`S_ML`): full IGD bytes minus `deviation_bytes`.
+- `ml_compression_rate_raw_pct`: `100 * S_ML / raw RGB/RGBA bytes`.
+- `ml_compression_rate_full_pct`: `100 * S_ML / full IGD bytes`.
+
+Lower rates mean smaller retained representations. A rate of 100% means equal
+size; there is no `1 -` in these metrics. All other bytes are retained, including
+compressed bases, ID stream, Huffman codebook, row offsets and metadata. This
+is a conservative storage accounting measure, not the size of a newly serialized
+valid IGD, the NPZ archives, or tensors in RAM. Discarding deviations prevents
+full RGB reconstruction. No deviation files or modified IGDs are created.
+
+The new metrics appear in `per_image.csv`, in each group's `metrics` distribution
+in `summary.json`, and in a dedicated section of `report.md`. Aggregate fields
+`total_ml_compression_rate_raw_pct` and `total_ml_compression_rate_full_pct`
+use sums of bytes, not the mean of per-image rates. Existing savings metrics
+retain their original meaning. No K report is required.
+
 The validation analysis in `notebooks/v4_inference_Kbased.ipynb` selected
 K_min=32 for the next experiment. This is an experimental threshold, not evidence
 that modifying compression will improve classification.

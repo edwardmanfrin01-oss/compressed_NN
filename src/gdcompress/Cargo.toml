@@ -40,6 +40,10 @@ path = "src/bin/gdcompress.rs"
 name = "igd_base_counts"
 path = "src/bin/igd_base_counts.rs"
 
+[[bin]]
+name = "igd_ml_sizes"
+path = "src/bin/igd_ml_sizes.rs"
+
 [[bench]]
 name = "benchmark"
 harness = false

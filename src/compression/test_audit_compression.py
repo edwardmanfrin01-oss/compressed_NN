@@ -1,4 +1,5 @@
 import struct
+import io
 import json
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import unittest
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
-from audit_compression import describe, image_id, index_npz, read_header, read_npz_sizes, summarize
+from audit_compression import describe, image_id, index_npz, read_header, read_npz_sizes, summarize, ml_storage_metrics, read_ml_sizes, write_readable_report
 
 
 def make_npz(path, shape=(2, 3), compression=ZIP_STORED):
@@ -20,6 +21,41 @@ def make_npz(path, shape=(2, 3), compression=ZIP_STORED):
 
 
 class AuditTests(unittest.TestCase):
+    def test_ml_rates_use_retained_fraction_and_byte_weighted_totals(self):
+        first = dict(raw_bytes=100, igd_bytes=80, **ml_storage_metrics(80, 20, 100))
+        second = dict(raw_bytes=900, igd_bytes=300, **ml_storage_metrics(300, 200, 900))
+        self.assertEqual(first['ml_bytes'], 60)
+        self.assertEqual(first['ml_compression_rate_raw_pct'], 60)
+        self.assertEqual(first['ml_compression_rate_full_pct'], 75)
+        group = summarize([first, second])
+        self.assertEqual(group['total_ml_compression_rate_raw_pct'], 16)
+        self.assertAlmostEqual(group['total_ml_compression_rate_full_pct'], 100 * 160 / 380)
+        self.assertEqual(group['deviation_bytes'], 220)
+        # With no deviations, the full-file reference rate must be 100%.
+        self.assertEqual(ml_storage_metrics(80, 0, 100)['ml_compression_rate_full_pct'], 100)
+        with self.assertRaises(ValueError):
+            ml_storage_metrics(80, 81, 100)
+
+    def test_ml_helper_errors_and_size_mismatches_are_not_silently_counted(self):
+        from types import SimpleNamespace
+        for response in ('ERROR\tUnsupported codec\n', '', '81\t20\n'):
+            helper = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(response))
+            with self.assertRaises(ValueError):
+                read_ml_sizes(helper, Path('image.igd'), 80, 100)
+        helper = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO('80\t20\n'))
+        self.assertEqual(read_ml_sizes(helper, Path('image.igd'), 80, 100)['ml_bytes'], 60)
+
+    def test_ml_readable_report_includes_rates_and_their_convention(self):
+        row = dict(raw_bytes=100, igd_bytes=80, **ml_storage_metrics(80, 20, 100))
+        report = dict(configuration={'ml_storage': True}, groups={'all': summarize([row])}, missing_png=[])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'report.md'
+            write_readable_report(report, path)
+            text = path.read_text(encoding='utf-8')
+            self.assertIn('60.00%', text)
+            self.assertIn('75.00%', text)
+            self.assertIn('100 * S_ML / S_reference', text)
+
     def test_npz_stored_and_compressed_tensor_sizes_and_shape(self):
         with tempfile.TemporaryDirectory() as folder:
             for compression in (ZIP_STORED, ZIP_DEFLATED):

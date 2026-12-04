@@ -1,5 +1,41 @@
 # ML helpers
 
+## ResNet20 trained from scratch
+
+`models.CustomResNet20(num_classes=10, in_channels=1)` implements the CIFAR
+ResNet20 structure: a 3x3 stem, three stages of three two-convolution residual
+blocks (16/32/64 channels), adaptive average pooling, and a linear classifier.
+It has 269,434 trainable parameters for one input channel and ten classes.
+There are no pretrained weights, frozen parameters, or frozen BatchNorm
+statistics. The output is logits for CrossEntropyLoss, not softmax probabilities.
+
+At stage transitions, option-A shortcuts subsample by stride 2 and zero-pad
+channels without learned projections. Otherwise they are identities. Comments
+in `models.py` explain each step. No initial max-pool is used: 224x224 maps
+remain 224x224, 112x112, then 56x56 through the stages. Small parameter count
+therefore does not guarantee low activation memory or low runtime at 224x224.
+
+In `notebooks/valid_v2v3v4_ResNet.ipynb`, set the following CONFIG entries:
+
+```python
+"version": "v4",
+"model": "CustomResNet20",
+"Kmin": 1024,
+"scale": None,
+"checkpoint_name": None,
+```
+
+The full-width checkpoint setting is ignored for this model. Model construction
+is seeded before random initialization. New checkpoints store `architecture`,
+and the GD inference notebook can reconstruct ResNet20 from it. Existing
+notebook configuration defaults are unchanged. Use a fresh kernel and run from
+the top. Configure the optimizer, scheduler, and epoch budget for scratch
+training rather than assuming a short fine-tuning schedule will suffice.
+For standalone inference, use `data_root_override="output/v4_Kmin1024"` to
+select the current feature directory, and choose the matching test manifest.
+
+Checks: `python -B -m unittest discover -s src/tests -p test_resnet20.py`.
+
 - `helper_functions.py`: `train_step`, `test_step`, `summarize_training_time`.
   `train_step` returns loss, percentage accuracy, and training_seconds.
   Timing covers the epoch loop (data, transfers, forward/backward passes,
